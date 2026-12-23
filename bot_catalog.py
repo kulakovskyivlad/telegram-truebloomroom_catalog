@@ -2222,17 +2222,32 @@ def process_pending_telegram_update(data):
         
         message = update.effective_message
 
-        print(
-            "[UPDATE DEBUG] "
-            f"keys={sorted(data.keys())} "
-            f"effective_type={type(message).__name__ if message else None} "
-            f"chat_type={message.chat.type if message else None} "
-            f"chat_id={message.chat_id if message else None} "
-            f"thread_id={message.message_thread_id if message else None} "
-            f"text={bool(message.text) if message else None} "
-            f"caption={bool(message.caption) if message else None}",
-            flush=True,
-        )
+        if message:
+            print(
+                "[UPDATE DEBUG] "
+                f"update_id={update.update_id} "
+                f"message_id={message.message_id} "
+                f"chat_type={message.chat.type} "
+                f"chat_id={message.chat_id} "
+                f"thread_id={message.message_thread_id} "
+                f"text={bool(message.text)} "
+                f"caption={bool(message.caption)} "
+                f"photo={bool(message.photo)} "
+                f"photo_sizes={len(message.photo) if message.photo else 0} "
+                f"video={bool(message.video)} "
+                f"document={bool(message.document)} "
+                f"media_group_id={message.media_group_id} "
+                f"has_animation={bool(message.animation)}",
+                flush=True,
+            )
+        else:
+            print(
+                "[UPDATE DEBUG] "
+                f"update_id={update.update_id} "
+                f"keys={sorted(data.keys())} "
+                "effective_message=None",
+                flush=True,
+            )
 
         future = asyncio.run_coroutine_threadsafe(
             application.process_update(update),
