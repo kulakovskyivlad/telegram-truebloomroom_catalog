@@ -2157,6 +2157,7 @@ async def run_bot():
         "[WEBHOOK INFO] "
         f"allowed_updates={info.allowed_updates} "
         f"pending_update_count={info.pending_update_count} "
+        f"last_error_date={info.last_error_date} "
         f"last_error={info.last_error_message}",
         flush=True,
     )
