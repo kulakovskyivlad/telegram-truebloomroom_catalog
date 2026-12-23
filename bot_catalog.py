@@ -2252,11 +2252,21 @@ def telegram_webhook():
     try:
         data = request.get_json(force=True)
 
+        print(
+            "[WEBHOOK RECEIVED] Telegram request reached Flask",
+            flush=True,
+        )
+
         threading.Thread(
             target=process_pending_telegram_update,
             args=(data,),
             daemon=True,
         ).start()
+
+        print(
+            "[WEBHOOK RESPONSE] Flask returning HTTP 200",
+            flush=True,
+        )
 
         return jsonify({
             "status": "accepted"
