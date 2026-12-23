@@ -2151,6 +2151,16 @@ async def run_bot():
         drop_pending_updates=False,
     )
 
+    info = await application.bot.get_webhook_info()
+
+    print(
+        "[WEBHOOK INFO] "
+        f"allowed_updates={info.allowed_updates} "
+        f"pending_update_count={info.pending_update_count} "
+        f"last_error={info.last_error_message}",
+        flush=True,
+    )
+
     print("=== WEBHOOK SET ===", flush=True)
 
     print("Telegram bot started", flush=True)
