@@ -2208,6 +2208,19 @@ def process_pending_telegram_update(data):
             data,
             application.bot,
         )
+        message = update.effective_message
+
+        if message and message.chat.type in ("group", "supergroup"):
+            print(
+                "[GROUP UPDATE] "
+                f"chat_id={message.chat_id} "
+                f"message_id={message.message_id} "
+                f"thread_id={message.message_thread_id} "
+                f"has_text={bool(message.text)} "
+                f"has_caption={bool(message.caption)}",
+                flush=True,
+            )
+
 
         future = asyncio.run_coroutine_threadsafe(
             application.process_update(update),
