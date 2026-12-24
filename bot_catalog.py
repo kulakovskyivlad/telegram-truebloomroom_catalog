@@ -4,6 +4,7 @@ import json
 import asyncio
 import threading
 import io
+import secrets
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -39,6 +40,9 @@ PORT = int(os.environ.get("PORT", 10000))
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
 CONSULTATION_ADMIN_ID = os.environ["CONSULTATION_ADMIN_ID"].strip()
+TELEGRAM_WEBHOOK_SECRET_TOKEN = os.environ[
+    "TELEGRAM_WEBHOOK_SECRET_TOKEN"
+]
 
 
 SCOPES = [
@@ -2104,7 +2108,9 @@ def build_application():
 
     app.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
+            filters.TEXT
+            & filters.ChatType.PRIVATE
+            & ~filters.COMMAND,
             checkout_message
         )
     )
@@ -2148,6 +2154,7 @@ async def run_bot():
 
     await application.bot.set_webhook(
         url=webhook_url,
+        secret_token=TELEGRAM_WEBHOOK_SECRET_TOKEN,
         drop_pending_updates=False,
     )
 
@@ -2265,6 +2272,20 @@ def process_pending_telegram_update(data):
 
 @flask_app.post("/telegram")
 def telegram_webhook():
+
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token",
+        ""
+    )
+
+    if not secrets.compare_digest(
+        received_secret,
+        TELEGRAM_WEBHOOK_SECRET_TOKEN
+    ):
+        return jsonify({
+            "status": "unauthorized"
+        }), 403
+
     try:
         data = request.get_json(force=True)
 
