@@ -4,6 +4,11 @@ import json
 import asyncio
 import threading
 import io
+import secrets
+import time
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -39,8 +44,19 @@ PORT = int(os.environ.get("PORT", 10000))
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
 CONSULTATION_ADMIN_ID = os.environ["CONSULTATION_ADMIN_ID"].strip()
+TELEGRAM_WEBHOOK_SECRET_TOKEN = os.environ[
+    "TELEGRAM_WEBHOOK_SECRET_TOKEN"
+]
 
+REVIEWS_SITE_API_URL = os.environ.get(
+    "REVIEWS_SITE_API_URL",
+    ""
+).strip()
 
+REVIEWS_INTERNAL_API_SECRET = os.environ.get(
+    "REVIEWS_INTERNAL_API_SECRET",
+    ""
+).strip()
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive.readonly",
@@ -53,6 +69,51 @@ CATEGORY_ORDER = [
     "Супутні товари",
     "Горщики та кашпо",
 ]
+
+def forward_review_to_site(data):
+    if not REVIEWS_SITE_API_URL or not REVIEWS_INTERNAL_API_SECRET:
+        raise RuntimeError(
+            "Reviews site API is not configured"
+        )
+
+    body = json.dumps(
+        data,
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    req = Request(
+        REVIEWS_SITE_API_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {REVIEWS_INTERNAL_API_SECRET}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urlopen(req, timeout=15) as response:
+            response_body = response.read(4096).decode(
+                "utf-8",
+                errors="replace",
+            )
+
+            if response.status not in (200, 202):
+                raise RuntimeError(
+                    f"Reviews API returned HTTP {response.status}"
+                )
+
+            return response.status, response_body
+
+    except HTTPError as error:
+        raise RuntimeError(
+            f"Reviews API returned HTTP {error.code}"
+        ) from error
+
+    except URLError as error:
+        raise RuntimeError(
+            f"Reviews API connection failed: {error.reason}"
+        ) from error
 
 ORCHID_TEENAGERS_IMAGE_URL = (
     "https://drive.google.com/file/d/"
@@ -1992,6 +2053,683 @@ async def back_categories(
         reply_markup=reply_markup,
     )
 
+
+REVIEWS_MEDIA_POLL_INTERVAL = 15
+REVIEWS_MEDIA_RENEW_INTERVAL = 240
+REVIEWS_MEDIA_UPLOAD_TIMEOUT = 120
+REVIEWS_MEDIA_MAX_FILE_SIZE = 20 * 1024 * 1024
+
+
+
+def _reviews_api_request(path, method="GET", payload=None, timeout=30):
+    if not REVIEWS_SITE_API_URL or not REVIEWS_INTERNAL_API_SECRET:
+        raise RuntimeError("Reviews API is not configured")
+
+    parsed_url = urlsplit(REVIEWS_SITE_API_URL)
+
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise RuntimeError("Reviews site API URL is invalid")
+
+    base_url = urlunsplit((
+        parsed_url.scheme,
+        parsed_url.netloc,
+        "",
+        "",
+        "",
+    )).rstrip("/")
+
+    if not path.startswith("/"):
+        raise ValueError("Reviews API path must start with '/'")
+
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+
+    req = Request(
+        f"{base_url}{path}",
+        data=body,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {REVIEWS_INTERNAL_API_SECRET}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+
+    with urlopen(req, timeout=timeout) as response:
+        raw = response.read()
+
+    return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def _reviews_upload_to_r2(upload_url, headers, content):
+    req = Request(
+        upload_url,
+        data=content,
+        method="PUT",
+        headers=headers,
+    )
+
+    with urlopen(req, timeout=REVIEWS_MEDIA_UPLOAD_TIMEOUT) as response:
+        return response.status
+
+
+async def _reviews_renew_lease(task, stop_event):
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=REVIEWS_MEDIA_RENEW_INTERVAL,
+            )
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        payload = {
+            "mediaId": task["mediaId"],
+            "generation": task["generation"],
+            "leaseToken": task["leaseToken"],
+        }
+
+        try:
+            await asyncio.to_thread(
+                _reviews_api_request,
+                "/api/internal/reviews/media/tasks/renew",
+                "POST",
+                payload,
+            )
+        except Exception as error:
+            print(
+                f"Review media lease renewal failed: {error}",
+                flush=True,
+            )
+            stop_event.set()
+            return
+
+
+async def _reviews_process_media_task(bot, task):
+    stop_renewal = asyncio.Event()
+    renewal_task = asyncio.create_task(
+        _reviews_renew_lease(task, stop_renewal)
+    )
+
+    success = False
+    error_message = None
+
+    try:
+        telegram_file = await bot.get_file(task["telegramFileId"])
+
+        expected_size = task.get("fileSize") or 0
+
+        if expected_size > REVIEWS_MEDIA_MAX_FILE_SIZE:
+            raise RuntimeError(
+                f"File exceeds maximum allowed size: {expected_size} bytes"
+            )
+
+        buffer = io.BytesIO()
+        await telegram_file.download_to_memory(out=buffer)
+        content = buffer.getvalue()
+
+        if not content or len(content) > REVIEWS_MEDIA_MAX_FILE_SIZE:
+            raise RuntimeError(
+                f"Downloaded file has invalid size: {len(content)} bytes"
+            )
+        if expected_size > 0 and len(content) != expected_size:
+            raise RuntimeError(
+                f"Downloaded size mismatch: expected {expected_size}, "
+                f"received {len(content)}"
+            )
+
+        upload_headers = task["uploadHeaders"]
+        upload_url = task["uploadUrl"]
+
+        await asyncio.to_thread(
+            _reviews_upload_to_r2,
+            upload_url,
+            upload_headers,
+            content,
+        )
+
+        if stop_renewal.is_set():
+            raise RuntimeError("Media lease renewal failed; upload result is not trusted")
+
+        success = True
+
+    except Exception as error:
+        error_message = str(error)[:1000]
+        print(
+            f"Review media upload failed "
+            f"(mediaId={task.get('mediaId')}): {error_message}",
+            flush=True,
+        )
+
+    finally:
+        stop_renewal.set()
+        await renewal_task
+
+    completion = {
+        "mediaId": task["mediaId"],
+        "generation": task["generation"],
+        "leaseToken": task["leaseToken"],
+        "success": success,
+    }
+
+    if error_message:
+        completion["error"] = error_message
+
+    try:
+        await asyncio.to_thread(
+            _reviews_api_request,
+            "/api/internal/reviews/media/tasks/complete",
+            "POST",
+            completion,
+        )
+    except Exception as error:
+        print(
+            f"Review media completion request failed "
+            f"(mediaId={task.get('mediaId')}): {error}",
+            flush=True,
+        )
+
+
+async def reviews_media_worker(bot):
+    if not REVIEWS_SITE_API_URL or not REVIEWS_INTERNAL_API_SECRET:
+        print(
+            "Review media worker disabled: API configuration is missing",
+            flush=True,
+        )
+        return
+
+    print("Review media worker started", flush=True)
+
+    while True:
+        try:
+            result = await asyncio.to_thread(
+                _reviews_api_request,
+                "/api/internal/reviews/media/tasks",
+            )
+
+            tasks = result.get("tasks", [])
+
+            for task in tasks:
+                await _reviews_process_media_task(bot, task)
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as error:
+            print(
+                f"Review media worker polling failed: {error}",
+                flush=True,
+            )
+
+        await asyncio.sleep(REVIEWS_MEDIA_POLL_INTERVAL)
+
+
+REVIEWS_INGEST_POLL_INTERVAL = 15
+REVIEWS_INGEST_LEASE_SECONDS_DEFAULT = 120
+REVIEWS_INGEST_LEASE_SAFETY_MARGIN_SECONDS = 5
+REVIEWS_INGEST_HTTP_TIMEOUT_SECONDS = 30
+REVIEWS_INGEST_RETRY_BASE_DELAY = 1
+REVIEWS_INGEST_RETRY_MAX_DELAY = 10
+REVIEWS_INGEST_ERROR_MAX_LENGTH = 1000
+REVIEWS_INGEST_CHAT_ID = "-1003668734199"
+REVIEWS_INGEST_THREAD_ID = 15
+
+
+class ReviewsIngestLeaseLost(RuntimeError):
+    pass
+
+
+class ReviewsIngestCompletionRejected(RuntimeError):
+    pass
+
+
+class ReviewsIngestTransientError(RuntimeError):
+    pass
+
+
+class ReviewsIngestStopped(RuntimeError):
+    pass
+
+
+def _reviews_ingest_format_error(error):
+    message = str(error).strip() or type(error).__name__
+    return message[:REVIEWS_INGEST_ERROR_MAX_LENGTH]
+
+
+def _reviews_ingest_validate_identity(task):
+    if not isinstance(task, dict):
+        raise ValueError("Ingest task must be an object")
+
+    group_id = task.get("groupId")
+    if (
+        not isinstance(group_id, str)
+        or not group_id
+        or len(group_id) > 128
+    ):
+        raise ValueError("Ingest task has invalid groupId")
+
+    generation = task.get("generation")
+    if (
+        isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation < 1
+    ):
+        raise ValueError("Ingest task has invalid generation")
+
+    lease_token = task.get("leaseToken")
+    if (
+        not isinstance(lease_token, str)
+        or not lease_token
+        or len(lease_token) > 128
+    ):
+        raise ValueError("Ingest task has invalid leaseToken")
+
+    return group_id
+
+
+def _reviews_process_ingest_group(task):
+    """Validate the claimed group and prepare it for completion.
+
+    Next.js performs the actual Review/ReviewMedia persistence using the
+    stored Telegram payloads. The bot must only confirm success after it has
+    verified that the claimed group is structurally valid and belongs to the
+    configured reviews chat/thread.
+    """
+
+    group_id = _reviews_ingest_validate_identity(task)
+    messages = task.get("messages")
+
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("Ingest group has no messages")
+
+    for index, item in enumerate(messages):
+        if not isinstance(item, dict):
+            raise ValueError(f"Message #{index} must be an object")
+
+        payload = item.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError(f"Message #{index} has invalid payload")
+
+        update_id = payload.get("update_id")
+        if (
+            isinstance(update_id, bool)
+            or not isinstance(update_id, int)
+            or update_id < 0
+            or update_id > 2147483647
+        ):
+            raise ValueError(f"Message #{index} has invalid update_id")
+
+        message = payload.get("message")
+        if not isinstance(message, dict):
+            raise ValueError(f"Message #{index} payload has no message")
+
+        message_id = message.get("message_id")
+        if (
+            isinstance(message_id, bool)
+            or not isinstance(message_id, int)
+            or message_id <= 0
+        ):
+            raise ValueError(f"Message #{index} has invalid message_id")
+
+        message_date = message.get("date")
+        if (
+            isinstance(message_date, bool)
+            or not isinstance(message_date, int)
+            or message_date < 0
+        ):
+            raise ValueError(f"Message #{index} has invalid date")
+
+        chat = message.get("chat")
+        if not isinstance(chat, dict):
+            raise ValueError(f"Message #{index} has no chat")
+        if str(chat.get("id")) != REVIEWS_INGEST_CHAT_ID:
+            raise ValueError(f"Message #{index} belongs to another chat")
+        if message.get("message_thread_id") != REVIEWS_INGEST_THREAD_ID:
+            raise ValueError(f"Message #{index} belongs to another thread")
+
+        event_update_id = item.get("updateId")
+        if event_update_id is not None and event_update_id != update_id:
+            raise ValueError(f"Message #{index} updateId mismatch")
+
+        event_message_id = item.get("messageId")
+        if event_message_id is not None and event_message_id != message_id:
+            raise ValueError(f"Message #{index} messageId mismatch")
+
+    return {
+        "groupId": group_id,
+        "messageCount": len(messages),
+    }
+
+
+def _reviews_complete_ingest_task(
+    task,
+    success,
+    error_message=None,
+    timeout=REVIEWS_INGEST_HTTP_TIMEOUT_SECONDS,
+):
+    payload = {
+        "groupId": task["groupId"],
+        "generation": task["generation"],
+        "leaseToken": task["leaseToken"],
+        "success": bool(success),
+    }
+
+    if not success:
+        payload["error"] = (
+            error_message or "Task processing failed"
+        )[:REVIEWS_INGEST_ERROR_MAX_LENGTH]
+
+    return _reviews_api_request(
+        "/api/internal/reviews/telegram/tasks/complete",
+        "POST",
+        payload,
+        timeout=timeout,
+    )
+
+
+def _reviews_ingest_http_status(error):
+    return error.code if isinstance(error, HTTPError) else None
+
+
+def _reviews_ingest_is_transient_status(status):
+    return status in (408, 425, 429) or (status is not None and status >= 500)
+
+
+async def _reviews_ingest_wait(stop_event, timeout):
+    if stop_event is None:
+        await asyncio.sleep(timeout)
+        return
+
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def _reviews_submit_ingest_completion(
+    task,
+    success,
+    error_message,
+    task_deadline,
+    stop_event=None,
+):
+    attempt = 0
+
+    while True:
+        remaining = task_deadline - time.monotonic()
+
+        if remaining <= 0:
+            raise ReviewsIngestLeaseLost(
+                "Lease expired before completion was submitted"
+            )
+
+        if stop_event is not None and stop_event.is_set():
+            raise ReviewsIngestStopped(
+                "Worker stopped before completion was submitted"
+            )
+
+        timeout = min(REVIEWS_INGEST_HTTP_TIMEOUT_SECONDS, remaining)
+
+        try:
+            response = await asyncio.to_thread(
+                _reviews_complete_ingest_task,
+                task,
+                success,
+                error_message,
+                timeout,
+            )
+
+            if not isinstance(response, dict):
+                raise ReviewsIngestTransientError(
+                    "Invalid completion response"
+                )
+
+            return response
+
+        except ReviewsIngestTransientError:
+            transient_error = "Invalid completion response"
+        except HTTPError as error:
+            status = _reviews_ingest_http_status(error)
+
+            if status == 409:
+                raise ReviewsIngestLeaseLost(
+                    "Task lease is expired or no longer owned"
+                ) from error
+
+            if not _reviews_ingest_is_transient_status(status):
+                detail = _reviews_ingest_format_error(error)
+                raise ReviewsIngestCompletionRejected(
+                    f"Completion rejected with HTTP {status}: {detail}"
+                ) from error
+
+            transient_error = f"HTTP {status}"
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+            transient_error = _reviews_ingest_format_error(error)
+        except ReviewsIngestLeaseLost:
+            raise
+        except ReviewsIngestCompletionRejected:
+            raise
+
+        delay = min(
+            REVIEWS_INGEST_RETRY_BASE_DELAY * (2 ** attempt),
+            REVIEWS_INGEST_RETRY_MAX_DELAY,
+        )
+        attempt += 1
+        remaining = task_deadline - time.monotonic()
+
+        if remaining <= 0 or delay >= remaining:
+            raise ReviewsIngestLeaseLost(
+                "Task deadline exhausted while retrying completion"
+            )
+
+        print(
+            f"Review ingest completion retry in {delay}s "
+            f"(groupId={task.get('groupId')}): {transient_error}",
+            flush=True,
+        )
+        await _reviews_ingest_wait(stop_event, delay)
+
+
+async def _reviews_process_ingest_task(
+    task,
+    task_deadline,
+    stop_event=None,
+):
+    try:
+        group_id = _reviews_ingest_validate_identity(task)
+    except Exception as error:
+        print(
+            f"Review ingest task skipped: {_reviews_ingest_format_error(error)}",
+            flush=True,
+        )
+        return False
+
+    success = False
+    error_message = None
+
+    try:
+        result = _reviews_process_ingest_group(task)
+        success = True
+    except Exception as error:
+        error_message = _reviews_ingest_format_error(error)
+        print(
+            f"Review ingest group processing failed "
+            f"(groupId={group_id}): {error_message}",
+            flush=True,
+        )
+
+    if time.monotonic() >= task_deadline:
+        print(
+            f"Review ingest lease expired before completion "
+            f"(groupId={group_id})",
+            flush=True,
+        )
+        return False
+
+    try:
+        response = await _reviews_submit_ingest_completion(
+            task,
+            success,
+            error_message,
+            task_deadline,
+            stop_event,
+        )
+    except ReviewsIngestLeaseLost as error:
+        print(
+            f"Review ingest lease lost (groupId={group_id}): {error}",
+            flush=True,
+        )
+        return False
+    except ReviewsIngestStopped:
+        print(
+            f"Review ingest worker stopped before completion "
+            f"(groupId={group_id})",
+            flush=True,
+        )
+        return False
+    except ReviewsIngestCompletionRejected as error:
+        print(
+            f"Review ingest completion rejected "
+            f"(groupId={group_id}): {error}",
+            flush=True,
+        )
+        return False
+    except Exception as error:
+        print(
+            f"Review ingest completion failed "
+            f"(groupId={group_id}): {_reviews_ingest_format_error(error)}",
+            flush=True,
+        )
+        return False
+
+    status = response.get("status")
+    if success:
+        print(
+            f"[REVIEWS INGEST COMPLETED] "
+            f"groupId={group_id} "
+            f"messages={result['messageCount']} "
+            f"status={status} "
+            f"reviewId={response.get('reviewId')}",
+            flush=True,
+        )
+    else:
+        print(
+            f"[REVIEWS INGEST FAILURE REPORTED] "
+            f"groupId={group_id} status={status}",
+            flush=True,
+        )
+
+    return True
+
+
+async def reviews_ingest_worker(stop_event=None):
+    if not REVIEWS_SITE_API_URL or not REVIEWS_INTERNAL_API_SECRET:
+        print(
+            "Review ingest worker disabled: API configuration is missing",
+            flush=True,
+        )
+        return
+
+    print("Review ingest worker started", flush=True)
+    active_groups = set()
+
+    while not (stop_event is not None and stop_event.is_set()):
+        try:
+            request_started_at = time.monotonic()
+            result = await asyncio.to_thread(
+                _reviews_api_request,
+                "/api/internal/reviews/telegram/tasks",
+            )
+
+            if not isinstance(result, dict):
+                raise RuntimeError("Invalid ingest tasks response")
+
+            tasks = result.get("tasks", [])
+            if not isinstance(tasks, list):
+                raise RuntimeError("Invalid ingest tasks list")
+
+            lease_seconds = result.get(
+                "leaseSeconds",
+                REVIEWS_INGEST_LEASE_SECONDS_DEFAULT,
+            )
+            if (
+                isinstance(lease_seconds, bool)
+                or not isinstance(lease_seconds, (int, float))
+                or lease_seconds <= 0
+            ):
+                raise RuntimeError("Invalid ingest leaseSeconds")
+
+            lease_budget = max(
+                0.0,
+                float(lease_seconds)
+                - REVIEWS_INGEST_LEASE_SAFETY_MARGIN_SECONDS,
+            )
+            batch_deadline = request_started_at + lease_budget
+            seen_in_batch = set()
+
+            for index, task in enumerate(tasks):
+                if stop_event is not None and stop_event.is_set():
+                    break
+
+                group_id = task.get("groupId") if isinstance(task, dict) else None
+                if not isinstance(group_id, str) or not group_id:
+                    print(
+                        "Review ingest task skipped: invalid groupId",
+                        flush=True,
+                    )
+                    continue
+
+                if group_id in active_groups or group_id in seen_in_batch:
+                    print(
+                        f"Review ingest task skipped: duplicate group "
+                        f"(groupId={group_id})",
+                        flush=True,
+                    )
+                    continue
+
+                remaining_time = batch_deadline - time.monotonic()
+                if remaining_time <= 0:
+                    print(
+                        "Review ingest batch lease budget expired; "
+                        "remaining tasks left for retry",
+                        flush=True,
+                    )
+                    break
+
+                remaining_tasks = len(tasks) - index
+                task_deadline = (
+                    time.monotonic() + remaining_time / remaining_tasks
+                )
+                seen_in_batch.add(group_id)
+                active_groups.add(group_id)
+
+                try:
+                    await _reviews_process_ingest_task(
+                        task,
+                        task_deadline,
+                        stop_event,
+                    )
+                finally:
+                    active_groups.discard(group_id)
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as error:
+            print(
+                f"Review ingest worker polling failed: {error}",
+                flush=True,
+            )
+
+        if stop_event is not None and stop_event.is_set():
+            break
+
+        await _reviews_ingest_wait(
+            stop_event,
+            REVIEWS_INGEST_POLL_INTERVAL,
+        )
+
+
 # ============================================================
 # TELEGRAM APPLICATION
 # ============================================================
@@ -2104,7 +2842,9 @@ def build_application():
 
     app.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
+            filters.TEXT
+            & filters.ChatType.PRIVATE
+            & ~filters.COMMAND,
             checkout_message
         )
     )
@@ -2139,6 +2879,15 @@ async def run_bot():
 
     print("=== TELEGRAM APPLICATION STARTED ===", flush=True)
 
+    reviews_media_worker_task = asyncio.create_task(
+        reviews_media_worker(application.bot),
+        name="reviews-media-worker",
+    )
+    reviews_ingest_worker_task = asyncio.create_task(
+        reviews_ingest_worker(),
+        name="reviews-ingest-worker",
+    )
+
     webhook_url = f"{RENDER_EXTERNAL_URL}/telegram"
 
     print(
@@ -2148,6 +2897,7 @@ async def run_bot():
 
     await application.bot.set_webhook(
         url=webhook_url,
+        secret_token=TELEGRAM_WEBHOOK_SECRET_TOKEN,
         drop_pending_updates=False,
     )
 
@@ -2172,6 +2922,19 @@ async def run_bot():
     print("=== BOT READY ===", flush=True)
 
     await asyncio.Event().wait()
+
+async def run_reviews_media_worker_only():
+    application = build_application()
+
+    try:
+        await application.initialize()
+        print("Telegram client initialized", flush=True)
+
+        print("Reviews media worker started", flush=True)
+        await reviews_media_worker(application.bot)
+
+    finally:
+        await application.shutdown()
 
 def run_bot_loop():
     print("=== BOT THREAD START ===", flush=True)
@@ -2265,13 +3028,67 @@ def process_pending_telegram_update(data):
 
 @flask_app.post("/telegram")
 def telegram_webhook():
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token",
+        ""
+    )
+
+    if not secrets.compare_digest(
+        received_secret,
+        TELEGRAM_WEBHOOK_SECRET_TOKEN
+    ):
+        return jsonify({
+            "status": "unauthorized"
+        }), 403
+
     try:
         data = request.get_json(force=True)
+
+        if not isinstance(data, dict):
+            return jsonify({"status": "invalid_payload"}), 400
 
         print(
             "[WEBHOOK RECEIVED] Telegram request reached Flask",
             flush=True,
         )
+
+        message = data.get("message")
+        if isinstance(message, dict):
+            chat = message.get("chat")
+
+            is_review = (
+                isinstance(chat, dict)
+                and str(chat.get("id")) == "-1003668734199"
+                and message.get("message_thread_id") == 15
+            )
+
+            if is_review:
+                try:
+                    status, response_body = forward_review_to_site(data)
+
+                    print(
+                        f"[REVIEWS FORWARDED] "
+                        f"update_id={data.get('update_id')} "
+                        f"HTTP {status} "
+                        f"response={response_body[:300]}",
+                        flush=True,
+                    )
+
+                    return jsonify({
+                        "status": "review_accepted"
+                    }), 200
+
+                except Exception as error:
+                    print(
+                        "[REVIEWS FORWARD FAILED] "
+                        f"update_id={data.get('update_id')} "
+                        f"error={error}",
+                        flush=True,
+                    )
+
+                    return jsonify({
+                        "status": "review_forward_failed"
+                    }), 503
 
         threading.Thread(
             target=process_pending_telegram_update,
@@ -2286,7 +3103,7 @@ def telegram_webhook():
 
         return jsonify({
             "status": "accepted"
-        })
+        }), 200
 
     except Exception as error:
         print("Webhook error:", error)
@@ -2301,6 +3118,13 @@ def telegram_webhook():
 # ============================================================
 
 if __name__ == "__main__":
+
+    if os.environ.get("REVIEWS_MEDIA_WORKER_ONLY") == "1":
+        print(
+            "REVIEWS_MEDIA_WORKER_ONLY is ignored: single Render Web "
+            "Service must keep Flask webhook and both review workers running",
+            flush=True,
+        )
 
     bot_thread = threading.Thread(
         target=run_bot_loop,
