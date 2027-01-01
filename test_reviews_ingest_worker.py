@@ -40,7 +40,7 @@ def make_task(
     generation=2,
     lease_token="lease-token-1",
     chat_id=-1003668734199,
-    thread_id=15,
+    thread_id=4,
     message_id=501,
     update_id=1001,
 ):
@@ -696,6 +696,166 @@ class ReviewsIngestWorkerTests(unittest.IsolatedAsyncioTestCase):
         for call in slow_calls:
             self.assertEqual(call[1]["generation"], 11)
             self.assertEqual(call[1]["leaseToken"], "lease-first")
+
+    async def test_old_thread_id_is_rejected_by_ingest_worker(self):
+        self.assertEqual(bot_catalog.REVIEWS_INGEST_THREAD_ID, 4)
+        task = make_task(thread_id=15)
+        calls = []
+
+        def fake_api_request(
+            path,
+            method="GET",
+            payload=None,
+            timeout=30,
+        ):
+            calls.append((path, method, payload))
+            return {"ok": True, "status": "PROCESSED"}
+
+        with patch.object(
+            bot_catalog,
+            "_reviews_api_request",
+            side_effect=fake_api_request,
+        ):
+            processed = await bot_catalog._reviews_process_ingest_task(
+                task,
+                time.monotonic() + 120,
+            )
+
+        self.assertTrue(processed)
+        self.assertEqual(len(calls), 1)
+        payload = calls[0][2]
+        self.assertIs(payload["success"], False)
+        self.assertIn("another thread", payload["error"])
+
+
+class ReviewsWebhookTests(unittest.TestCase):
+    def setUp(self):
+        self.client = bot_catalog.flask_app.test_client()
+        self.headers = {
+            "X-Telegram-Bot-Api-Secret-Token":
+                "local-test-telegram-secret",
+        }
+
+    def make_update(self, message_fields, thread_id=4):
+        message = {
+            "message_id": 900001,
+            "date": 1767000000,
+            "chat": {"id": -1003668734199},
+            "message_thread_id": thread_id,
+        }
+        message.update(message_fields)
+        return {
+            "update_id": 1900000001,
+            "message": message,
+        }
+
+    def test_webhook_text_reply_with_reply_to_message_is_forwarded(self):
+        payload = self.make_update({
+            "text": "Отзыв клиента",
+            "reply_to_message": {
+                "message_id": 900000,
+                "text": "Предыдущее сообщение",
+            },
+        })
+
+        with patch.object(
+            bot_catalog,
+            "forward_review_to_site",
+            return_value=(202, '{"ok":true}'),
+        ) as forward:
+            response = self.client.post(
+                "/telegram",
+                json=payload,
+                headers=self.headers,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.get_json(),
+            {"status": "review_accepted"},
+        )
+        forward.assert_called_once_with(payload)
+
+    def test_webhook_forwards_supported_media_and_captions(self):
+        cases = [
+            {"photo": [{"file_id": "photo-1"}]},
+            {"video": {"file_id": "video-1"}},
+            {"caption": "Подпись к фото"},
+            {"text": "Текст"},
+        ]
+
+        for fields in cases:
+            with self.subTest(fields=fields), patch.object(
+                bot_catalog,
+                "forward_review_to_site",
+                return_value=(202, '{"ok":true}'),
+            ) as forward:
+                payload = self.make_update(fields)
+                response = self.client.post(
+                    "/telegram",
+                    json=payload,
+                    headers=self.headers,
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.get_json(),
+                    {"status": "review_accepted"},
+                )
+                forward.assert_called_once_with(payload)
+
+    def test_webhook_ignores_sticker_and_unsupported_messages(self):
+        cases = [
+            {"sticker": {"file_id": "sticker-1"}},
+            {"document": {"file_id": "document-1"}},
+            {"animation": {"file_id": "animation-1"}},
+            {"photo": []},
+            {"video": {}},
+            {"text": "   "},
+        ]
+
+        for fields in cases:
+            with self.subTest(fields=fields), patch.object(
+                bot_catalog,
+                "forward_review_to_site",
+            ) as forward, patch.object(
+                bot_catalog.threading,
+                "Thread",
+            ) as thread:
+                payload = self.make_update(fields)
+                response = self.client.post(
+                    "/telegram",
+                    json=payload,
+                    headers=self.headers,
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    response.get_json(),
+                    {"status": "review_ignored"},
+                )
+                forward.assert_not_called()
+                thread.assert_not_called()
+
+    def test_webhook_does_not_treat_old_thread_as_review(self):
+        payload = self.make_update({"text": "Старая тема"}, thread_id=15)
+
+        with patch.object(
+            bot_catalog,
+            "forward_review_to_site",
+        ) as forward, patch.object(
+            bot_catalog.threading,
+            "Thread",
+        ):
+            response = self.client.post(
+                "/telegram",
+                json=payload,
+                headers=self.headers,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"status": "accepted"})
+        forward.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -2272,7 +2272,7 @@ REVIEWS_INGEST_RETRY_BASE_DELAY = 1
 REVIEWS_INGEST_RETRY_MAX_DELAY = 10
 REVIEWS_INGEST_ERROR_MAX_LENGTH = 1000
 REVIEWS_INGEST_CHAT_ID = "-1003668734199"
-REVIEWS_INGEST_THREAD_ID = 15
+REVIEWS_INGEST_THREAD_ID = 4
 
 
 class ReviewsIngestLeaseLost(RuntimeError):
@@ -3026,6 +3026,23 @@ def process_pending_telegram_update(data):
         )
 
 
+def _reviews_message_has_supported_content(message):
+    if not isinstance(message, dict):
+        return False
+
+    text = message.get("text")
+    caption = message.get("caption")
+    photo = message.get("photo")
+    video = message.get("video")
+
+    return (
+        (isinstance(text, str) and bool(text.strip()))
+        or (isinstance(caption, str) and bool(caption.strip()))
+        or (isinstance(photo, list) and bool(photo))
+        or (isinstance(video, dict) and bool(video))
+    )
+
+
 @flask_app.post("/telegram")
 def telegram_webhook():
     received_secret = request.headers.get(
@@ -3058,11 +3075,23 @@ def telegram_webhook():
 
             is_review = (
                 isinstance(chat, dict)
-                and str(chat.get("id")) == "-1003668734199"
-                and message.get("message_thread_id") == 15
+                and str(chat.get("id")) == REVIEWS_INGEST_CHAT_ID
+                and message.get("message_thread_id") == REVIEWS_INGEST_THREAD_ID
             )
 
             if is_review:
+                if not _reviews_message_has_supported_content(message):
+                    print(
+                        f"[REVIEWS IGNORED] "
+                        f"update_id={data.get('update_id')} "
+                        f"reason=unsupported_message",
+                        flush=True,
+                    )
+
+                    return jsonify({
+                        "status": "review_ignored"
+                    }), 200
+
                 try:
                     status, response_body = forward_review_to_site(data)
 
